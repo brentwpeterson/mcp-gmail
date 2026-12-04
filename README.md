@@ -148,3 +148,13 @@ Environment variables (optional):
 ## License
 
 MIT
+
+## Which address a message is sent from
+
+`gmail_send_email`, `gmail_create_draft` and `gmail_update_draft` take an optional `from`.
+
+- `from` given: it must be one of the account's send-as aliases, or the call fails.
+- A reply (`threadId`) with no `from`: the message goes out from the alias the other side wrote to (To, Cc or Delivered-To on the thread), with that alias's signature. A pitch sent to brent@talk-commerce.com gets its reply from brent@talk-commerce.com.
+- Otherwise the account's default alias.
+
+Running sessions pick this up after their MCP server restarts.
