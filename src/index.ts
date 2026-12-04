@@ -78,39 +78,76 @@ async function getTasksClient() {
   return google.tasks({ version: "v1", auth });
 }
 
-// Cache for sender settings to avoid repeated API calls
+// Send-as aliases, cached so each call does not hit the settings API.
 interface SenderSettings {
   displayName: string;
   email: string;
   signatureHtml: string; // Raw HTML signature for HTML emails
 }
-let cachedSenderSettings: SenderSettings | null = null;
+let cachedSendAs: SenderSettings[] | null = null;
+let cachedDefaultEmail = "";
 
-async function getSenderSettings(): Promise<SenderSettings> {
-  if (cachedSenderSettings !== null) return cachedSenderSettings;
-
+async function getSendAsList(): Promise<SenderSettings[]> {
+  if (cachedSendAs !== null) return cachedSendAs;
   const gmail = await getGmailClient();
   const response = await gmail.users.settings.sendAs.list({ userId: "me" });
+  const list = response.data.sendAs || [];
+  const primary = list.find(s => s.isDefault) || list[0];
+  cachedDefaultEmail = (primary?.sendAsEmail || "").toLowerCase();
+  cachedSendAs = list.map(s => ({
+    displayName: s.displayName || primary?.displayName || "",
+    email: s.sendAsEmail || "",
+    signatureHtml: s.signature || "",
+  }));
+  return cachedSendAs;
+}
 
-  // Find the primary send-as (default) or first one
-  const sendAsSettings = response.data.sendAs || [];
-  const primary = sendAsSettings.find(s => s.isDefault) || sendAsSettings[0];
-
-  // Debug: log what we're getting from the API
-  console.error("SendAs settings found:", JSON.stringify({
-    displayName: primary?.displayName,
-    email: primary?.sendAsEmail,
-    isDefault: primary?.isDefault,
-    hasSignature: !!primary?.signature,
-  }, null, 2));
-
-  cachedSenderSettings = {
-    displayName: primary?.displayName || "",
-    email: primary?.sendAsEmail || "",
-    signatureHtml: primary?.signature || "", // Keep raw HTML
-  };
-
-  return cachedSenderSettings;
+/**
+ * The address a message goes out from.
+ *
+ * 1. `from` given: it must be one of the account's send-as aliases, or the
+ *    call fails (a From the account cannot send as would be rewritten or
+ *    rejected by Gmail, and the caller would never know).
+ * 2. A reply (threadId) with no `from`: answer from the alias the other side
+ *    wrote to, read from the To, Cc and Delivered-To headers of the thread's
+ *    messages, newest first. Brent, 2026-12-04: replies to pitches sent to
+ *    brent@talk-commerce.com went out from contentcucumber.com.
+ * 3. Otherwise the default alias.
+ */
+async function getSenderSettings(from?: string, threadId?: string): Promise<SenderSettings> {
+  const list = await getSendAsList();
+  const byEmail = (e: string) => list.find(s => s.email.toLowerCase() === e.toLowerCase());
+  if (from && from.trim()) {
+    const want = (from.match(/<([^>]+)>/)?.[1] || from).trim();
+    const hit = byEmail(want);
+    if (!hit) {
+      throw new Error(`"${want}" is not a send-as alias on this account. Aliases: ${list.map(s => s.email).join(", ")}`);
+    }
+    return hit;
+  }
+  if (threadId) {
+    const gmail = await getGmailClient();
+    const thread = await gmail.users.threads.get({
+      userId: "me",
+      id: threadId,
+      format: "metadata",
+      metadataHeaders: ["To", "Cc", "Delivered-To", "From"],
+    });
+    const msgs = [...(thread.data.messages || [])].reverse();
+    for (const m of msgs) {
+      const hs = m.payload?.headers || [];
+      const fromHdr = hs.find(h => h.name === "From")?.value || "";
+      if (list.some(s => fromHdr.toLowerCase().includes(s.email.toLowerCase()))) continue; // our own message
+      const addrs = hs
+        .filter(h => ["To", "Cc", "Delivered-To"].includes(h.name || ""))
+        .flatMap(h => (h.value || "").match(/[\w.+-]+@[\w.-]+/g) || []);
+      for (const a of addrs) {
+        const hit = byEmail(a);
+        if (hit) return hit;
+      }
+    }
+  }
+  return byEmail(cachedDefaultEmail) || list[0];
 }
 
 async function getMessageHeaders(messageId: string): Promise<{ messageId: string; references: string }> {
@@ -271,11 +308,11 @@ async function getAttachment(messageId: string, attachmentId: string, savePath: 
   };
 }
 
-async function sendEmail(to: string, subject: string, body: string, threadId?: string, originalMessageId?: string, html: boolean = false, cc?: string, bcc?: string) {
+async function sendEmail(to: string, subject: string, body: string, threadId?: string, originalMessageId?: string, html: boolean = false, cc?: string, bcc?: string, from?: string) {
   const gmail = await getGmailClient();
 
   // Get sender settings (name, email, signature)
-  const sender = await getSenderSettings();
+  const sender = await getSenderSettings(from, threadId);
 
   // Convert plain text body to HTML (escape HTML chars and preserve line breaks)
   const escapeHtml = (text: string) =>
@@ -473,11 +510,11 @@ async function getDraft(draftId: string) {
   };
 }
 
-async function createDraft(to: string, subject: string, body: string, threadId?: string, html: boolean = false, cc?: string, bcc?: string) {
+async function createDraft(to: string, subject: string, body: string, threadId?: string, html: boolean = false, cc?: string, bcc?: string, from?: string) {
   const gmail = await getGmailClient();
 
   // Get sender settings (name, email, signature)
-  const sender = await getSenderSettings();
+  const sender = await getSenderSettings(from, threadId);
 
   // Convert plain text body to HTML
   const escapeHtml = (text: string) =>
@@ -541,11 +578,11 @@ async function createDraft(to: string, subject: string, body: string, threadId?:
   };
 }
 
-async function updateDraft(draftId: string, to: string, subject: string, body: string, threadId?: string, html: boolean = false, cc?: string, bcc?: string) {
+async function updateDraft(draftId: string, to: string, subject: string, body: string, threadId?: string, html: boolean = false, cc?: string, bcc?: string, from?: string) {
   const gmail = await getGmailClient();
 
   // Get sender settings
-  const sender = await getSenderSettings();
+  const sender = await getSenderSettings(from, threadId);
 
   // Convert plain text body to HTML
   const escapeHtml = (text: string) =>
@@ -1130,6 +1167,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: "string",
             description: "Optional BCC recipients. Comma-separate multiple addresses.",
           },
+          from: {
+            type: "string",
+            description: "Optional send-as address to send from (must be an alias on the account). On a reply with no from, the alias the thread was sent to is used.",
+          },
           html: {
             type: "boolean",
             description: "If true, the body is sent as raw HTML (for styled tables, etc.) instead of being escaped as plain text. Default false.",
@@ -1261,6 +1302,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: "string",
             description: "Optional BCC recipients. Comma-separate multiple addresses.",
           },
+          from: {
+            type: "string",
+            description: "Optional send-as address to send from (must be an alias on the account). On a reply with no from, the alias the thread was sent to is used.",
+          },
           html: {
             type: "boolean",
             description: "If true, the body is sent as raw HTML (for styled tables, etc.) instead of being escaped as plain text. Default false.",
@@ -1302,6 +1347,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           bcc: {
             type: "string",
             description: "Optional BCC recipients. Comma-separate multiple addresses.",
+          },
+          from: {
+            type: "string",
+            description: "Optional send-as address to send from (must be an alias on the account). On a reply with no from, the alias the thread was sent to is used.",
           },
           html: {
             type: "boolean",
@@ -1715,7 +1764,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           args?.replyToMessageId as string | undefined,
           Boolean(args?.html),
           args?.cc as string | undefined,
-          args?.bcc as string | undefined
+          args?.bcc as string | undefined,
+          args?.from as string | undefined
         );
         return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
       }
@@ -1765,7 +1815,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           args?.threadId as string | undefined,
           Boolean(args?.html),
           args?.cc as string | undefined,
-          args?.bcc as string | undefined
+          args?.bcc as string | undefined,
+          args?.from as string | undefined
         );
         return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
       }
@@ -1779,7 +1830,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           args?.threadId as string | undefined,
           Boolean(args?.html),
           args?.cc as string | undefined,
-          args?.bcc as string | undefined
+          args?.bcc as string | undefined,
+          args?.from as string | undefined
         );
         return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
       }
